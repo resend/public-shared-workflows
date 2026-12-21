@@ -4,7 +4,8 @@
   "description": "",
   "type": "module",
   "scripts": {
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "test": "tsx --test rules.test.ts"
   },
   "license": "ISC",
   "dependencies": {

@@ -1,5 +1,6 @@
 import * as core from '@actions/core';
 import * as github from '@actions/github';
+import { isInternalAuthor, resolveSyncTarget, type LinearTicket } from './rules';
 
 const LINEAR_API_URL = 'https://api.linear.app/graphql';
 const LABEL = 'linear-synced';
@@ -9,14 +10,12 @@ const LINEAR_PRIORITY_LOW = 4;
 const linearApiKey = process.env.LINEAR_API_KEY!;
 const linearTeamId = process.env.LINEAR_TEAM_ID!;
 const token = process.env.GITHUB_TOKEN!;
-
-interface LinearResponse<T> {
-  data?: T;
-}
+const orgToken = process.env.GITHUB_ORG_TOKEN!;
+const dryRun = process.env.DRY_RUN === 'true';
 
 interface FindAttachmentData {
   attachments: {
-    nodes: Array<{ id: string; issue: { id: string; identifier: string } }>;
+    nodes: Array<{ id: string; issue: LinearTicket }>;
   };
 }
 
@@ -32,18 +31,12 @@ interface FindIssueLabelData {
 interface CreateIssueData {
   issueCreate: {
     success: boolean;
-    issue: { id: string; identifier: string };
+    issue: LinearTicket;
   };
 }
 
 interface CreateAttachmentData {
   attachmentCreate: {
-    success: boolean;
-  };
-}
-
-interface CreateRelationData {
-  issueRelationCreate: {
     success: boolean;
   };
 }
@@ -69,16 +62,21 @@ const FIND_ISSUE_LABEL_QUERY = `query FindIssueLabel($teamId: ID!, $labelName: S
   }
 }`;
 
-const CREATE_RELATION_MUTATION = `mutation CreateRelation($input: IssueRelationCreateInput!) {
-  issueRelationCreate(input: $input) {
+const CREATE_ISSUE_MUTATION = `mutation CreateIssue($input: IssueCreateInput!) {
+  issueCreate(input: $input) {
+    success
+    issue { id identifier }
+  }
+}`;
+
+const CREATE_ATTACHMENT_MUTATION = `mutation CreateAttachment($input: AttachmentCreateInput!) {
+  attachmentCreate(input: $input) {
     success
   }
 }`;
 
-const linearFetch = async <T>(
-  query: string,
-  variables: Record<string, unknown>,
-): Promise<LinearResponse<T>> => {
+// A failed lookup must stop the run: treating it as "no ticket found" is what creates duplicates.
+const linearFetch = async <T>(query: string, variables: Record<string, unknown>): Promise<T> => {
   const res = await fetch(LINEAR_API_URL, {
     method: 'POST',
     headers: {
@@ -87,13 +85,39 @@ const linearFetch = async <T>(
     },
     body: JSON.stringify({ query, variables }),
   });
-  return res.json() as Promise<LinearResponse<T>>;
+  const body = (await res.json()) as { data?: T; errors?: Array<{ message: string }> };
+  if (!res.ok || body.errors?.length || !body.data) {
+    const messages = body.errors?.map(e => e.message).join('; ') ?? `HTTP ${res.status}`;
+    throw new Error(`Linear API request failed: ${messages}`);
+  }
+  return body.data;
+};
+
+const findTicketByAttachmentUrl = async (url: string): Promise<LinearTicket | undefined> => {
+  const data = await linearFetch<FindAttachmentData>(FIND_ATTACHMENT_QUERY, { url });
+  return data.attachments.nodes[0]?.issue;
 };
 
 const run = async () => {
   const octokit = github.getOctokit(token);
+  const orgOctokit = github.getOctokit(orgToken);
   const { owner, repo } = github.context.repo;
   let githubPrLabelId: string | undefined;
+
+  // github.token cannot see private org memberships, and most of the org keeps its membership
+  // private, so the member list has to come from a token with org "Members: read".
+  const loadOrgMembers = async (): Promise<Set<string>> => {
+    const [members, publicMembers] = await Promise.all([
+      orgOctokit.paginate(orgOctokit.rest.orgs.listMembers, { org: owner, per_page: 100 }),
+      orgOctokit.paginate(orgOctokit.rest.orgs.listPublicMembers, { org: owner, per_page: 100 }),
+    ]);
+    if (members.length <= publicMembers.length) {
+      throw new Error(
+        `github-org-token can only see public members of ${owner}; it needs the org "Members: read" permission`,
+      );
+    }
+    return new Set(members.map(m => m.login.toLowerCase()));
+  };
 
   const getGitHubPrLabelId = async (): Promise<string> => {
     if (githubPrLabelId) return githubPrLabelId;
@@ -102,10 +126,9 @@ const run = async () => {
       teamId: linearTeamId,
       labelName: LINEAR_GITHUB_PR_LABEL,
     });
-    const label = [
-      ...(labelData.data?.teamLabels?.nodes ?? []),
-      ...(labelData.data?.workspaceLabels?.nodes ?? []),
-    ].find(node => !node.isGroup);
+    const label = [...labelData.teamLabels.nodes, ...labelData.workspaceLabels.nodes].find(
+      node => !node.isGroup,
+    );
 
     if (!label) {
       throw new Error(
@@ -117,8 +140,40 @@ const run = async () => {
     return githubPrLabelId;
   };
 
+  const getClosingIssueUrls = async (prNumber: number): Promise<string[]> => {
+    const data = await octokit.graphql<{
+      repository: {
+        pullRequest: { closingIssuesReferences: { nodes: Array<{ url: string }> } };
+      };
+    }>(
+      `query($owner: String!, $repo: String!, $number: Int!) {
+        repository(owner: $owner, name: $repo) {
+          pullRequest(number: $number) {
+            closingIssuesReferences(first: 20) { nodes { url } }
+          }
+        }
+      }`,
+      { owner, repo, number: prNumber },
+    );
+    return data.repository.pullRequest.closingIssuesReferences.nodes.map(n => n.url);
+  };
+
+  const attachPr = async (ticket: LinearTicket, pr: { number: number; html_url: string }) => {
+    const data = await linearFetch<CreateAttachmentData>(CREATE_ATTACHMENT_MUTATION, {
+      input: { issueId: ticket.id, url: pr.html_url, title: `GitHub PR #${pr.number}` },
+    });
+    if (!data.attachmentCreate.success) {
+      throw new Error(`Failed to attach PR #${pr.number} to ${ticket.identifier}`);
+    }
+  };
+
+  const markSynced = (prNumber: number) =>
+    octokit.rest.issues.addLabels({ owner, repo, issue_number: prNumber, labels: [LABEL] });
+
+  if (dryRun) core.info('Dry run: nothing will be written to GitHub or Linear');
+
   try {
-    await octokit.rest.issues.createLabel({
+    if (!dryRun) await octokit.rest.issues.createLabel({
       owner,
       repo,
       name: LABEL,
@@ -129,167 +184,88 @@ const run = async () => {
     if ((e as { status?: number }).status !== 422) throw e;
   }
 
-  const allPrs = await octokit.paginate(octokit.rest.pulls.list, {
-    owner,
-    repo,
-    state: 'open',
-    per_page: 100,
-  });
+  const [allPrs, orgMembers] = await Promise.all([
+    octokit.paginate(octokit.rest.pulls.list, { owner, repo, state: 'open', per_page: 100 }),
+    loadOrgMembers(),
+  ]);
 
-  const INTERNAL_ASSOCIATIONS = new Set(['OWNER', 'MEMBER', 'COLLABORATOR', 'MANNEQUIN']);
+  const unsynced = allPrs.filter(pr => !pr.draft && !pr.labels.some(l => l.name === LABEL));
+  const isInternalPr = (pr: (typeof allPrs)[number]) =>
+    pr.user === null ||
+    isInternalAuthor(
+      { login: pr.user.login, type: pr.user.type, association: pr.author_association },
+      orgMembers,
+    );
+  const untracked = unsynced.filter(pr => !isInternalPr(pr));
 
-  const isBot = (pr: (typeof allPrs)[number]) =>
-    pr.user?.type === 'Bot' ||
-    pr.user?.login.endsWith('[bot]') ||
-    pr.user?.login.endsWith('-bot');
-
-  const isOrgMember = async (username: string): Promise<boolean> => {
-    try {
-      await octokit.rest.orgs.checkMembershipForUser({ org: owner, username });
-      return true;
-    } catch {
-      return false;
+  if (dryRun) {
+    for (const pr of unsynced.filter(isInternalPr)) {
+      core.info(`[dry run] Skipping PR #${pr.number}: internal author`);
     }
-  };
+  }
 
-  const getClosingIssueUrls = async (prNumber: number): Promise<string[]> => {
-    try {
-      const data = await octokit.graphql<{
-        repository: {
-          pullRequest: { closingIssuesReferences: { nodes: Array<{ url: string }> } };
-        };
-      }>(
-        `query($owner: String!, $repo: String!, $number: Int!) {
-          repository(owner: $owner, name: $repo) {
-            pullRequest(number: $number) {
-              closingIssuesReferences(first: 20) { nodes { url } }
-            }
-          }
-        }`,
-        { owner, repo, number: prNumber },
-      );
-      return data.repository.pullRequest.closingIssuesReferences.nodes.map(n => n.url);
-    } catch (e: unknown) {
-      core.warning(
-        `Failed to fetch closing issues for PR #${prNumber}: ${(e as Error).message}`,
-      );
-      return [];
-    }
-  };
-
-  const candidates = allPrs.filter(
-    pr =>
-      !pr.draft &&
-      !pr.labels.some(l => l.name === LABEL) &&
-      !INTERNAL_ASSOCIATIONS.has(pr.author_association) &&
-      !isBot(pr),
-  );
-
-  const untracked = (
-    await Promise.all(
-      candidates.map(async pr => {
-        if (pr.author_association !== 'CONTRIBUTOR') return pr;
-        const member = await isOrgMember(pr.user!.login);
-        return member ? null : pr;
-      }),
-    )
-  ).filter(pr => pr !== null);
-
-  core.info(`${untracked.length} PR(s) without the label — checking Linear for existing tickets`);
+  core.info(`${untracked.length} external PR(s) without the label — checking Linear for existing tickets`);
 
   for (const pr of untracked) {
     core.info(`Processing PR #${pr.number}`);
-    const attachmentData = await linearFetch<FindAttachmentData>(FIND_ATTACHMENT_QUERY, {
-      url: pr.html_url,
-    });
 
-    const existing = attachmentData.data?.attachments?.nodes?.[0];
-
-    if (existing) {
-      await octokit.rest.issues.addLabels({
-        owner,
-        repo,
-        issue_number: pr.number,
-        labels: [LABEL],
-      });
-      core.info(`PR #${pr.number} already has a Linear ticket — re-added label`);
-      continue;
-    }
-
-    const linearLabelId = await getGitHubPrLabelId();
-    const createData = await linearFetch<CreateIssueData>(
-      `mutation CreateIssue($input: IssueCreateInput!) {
-        issueCreate(input: $input) {
-          success
-          issue { id identifier }
-        }
-      }`,
-      {
-        input: {
-          teamId: linearTeamId,
-          title: `#${pr.number} ${pr.title}`,
-          description: `GitHub PR by @${pr.user?.login}: ${pr.html_url}\n\n${pr.body ?? ''}`,
-          priority: LINEAR_PRIORITY_LOW,
-          labelIds: [linearLabelId],
-        },
-      },
+    const closingIssueUrls = await getClosingIssueUrls(pr.number);
+    const closedIssueTickets = (
+      await Promise.all(closingIssueUrls.map(findTicketByAttachmentUrl))
+    ).filter(ticket => ticket !== undefined);
+    const target = resolveSyncTarget(
+      await findTicketByAttachmentUrl(pr.html_url),
+      closedIssueTickets,
     );
 
-    if (!createData.data?.issueCreate?.success) {
-      core.warning(`Failed to create Linear ticket for PR #${pr.number}`);
-      continue;
-    }
+    switch (target.kind) {
+      case 'already-synced':
+        core.info(`PR #${pr.number} is already attached to ${target.ticket.identifier}`);
+        break;
 
-    const issue = createData.data.issueCreate.issue;
-
-    const attachData = await linearFetch<CreateAttachmentData>(
-      `mutation CreateAttachment($input: AttachmentCreateInput!) {
-        attachmentCreate(input: $input) {
-          success
+      case 'attach-to-existing':
+        if (dryRun) {
+          const identifiers = target.tickets.map(t => t.identifier).join(', ');
+          core.info(`[dry run] Would attach PR #${pr.number} to existing ticket(s) ${identifiers}`);
+          break;
         }
-      }`,
-      {
-        input: {
-          issueId: issue.id,
-          url: pr.html_url,
-          title: `GitHub PR #${pr.number}`,
-        },
-      },
-    );
+        for (const ticket of target.tickets) {
+          await attachPr(ticket, pr);
+          core.info(`Attached PR #${pr.number} to existing ticket ${ticket.identifier}`);
+        }
+        break;
 
-    if (!attachData.data?.attachmentCreate?.success) {
-      core.warning(`Failed to attach PR #${pr.number} to Linear ticket`);
-    }
-
-    const closingUrls = await getClosingIssueUrls(pr.number);
-    for (const url of closingUrls) {
-      const found = await linearFetch<FindAttachmentData>(FIND_ATTACHMENT_QUERY, { url });
-      const related = found.data?.attachments?.nodes?.[0]?.issue;
-
-      if (!related) {
-        core.info(`No Linear ticket found for linked issue ${url} — skipping relation`);
-        continue;
-      }
-
-      const rel = await linearFetch<CreateRelationData>(CREATE_RELATION_MUTATION, {
-        input: { issueId: issue.id, relatedIssueId: related.id, type: 'related' },
-      });
-
-      if (rel.data?.issueRelationCreate?.success) {
-        core.info(`Linked ${issue.identifier} <-> ${related.identifier} (related)`);
-      } else {
-        core.warning(`Failed to link ${issue.identifier} to ${related.identifier}`);
+      case 'create': {
+        const linearLabelId = await getGitHubPrLabelId();
+        if (dryRun) {
+          core.info(`[dry run] Would create a Linear ticket for PR #${pr.number}`);
+          break;
+        }
+        const created = await linearFetch<CreateIssueData>(CREATE_ISSUE_MUTATION, {
+          input: {
+            teamId: linearTeamId,
+            title: `#${pr.number} ${pr.title}`,
+            description: `GitHub PR by @${pr.user?.login}: ${pr.html_url}\n\n${pr.body ?? ''}`,
+            priority: LINEAR_PRIORITY_LOW,
+            labelIds: [linearLabelId],
+          },
+        });
+        if (!created.issueCreate.success) {
+          throw new Error(`Failed to create Linear ticket for PR #${pr.number}`);
+        }
+        try {
+          await attachPr(created.issueCreate.issue, pr);
+        } catch (e: unknown) {
+          // Without the attachment, only the label stops the next run from creating a second ticket.
+          await markSynced(pr.number);
+          throw e;
+        }
+        core.info(`Created Linear ticket ${created.issueCreate.issue.identifier} for PR #${pr.number}`);
+        break;
       }
     }
 
-    await octokit.rest.issues.addLabels({
-      owner,
-      repo,
-      issue_number: pr.number,
-      labels: [LABEL],
-    });
-
-    core.info(`Created Linear ticket ${issue.identifier} for PR #${pr.number}`);
+    if (!dryRun) await markSynced(pr.number);
   }
 };
 
