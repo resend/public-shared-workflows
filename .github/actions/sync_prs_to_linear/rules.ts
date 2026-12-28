@@ -14,17 +14,18 @@ export type SyncTarget =
   | { kind: 'attach-to-existing'; tickets: LinearTicket[] }
   | { kind: 'create' };
 
-// author_association alone is not enough: private org members show up as CONTRIBUTOR or
-// FIRST_TIME_CONTRIBUTOR, so org membership has to be checked against the real member list.
+// Repo permission instead of org membership: github.token cannot see private members, but it can read their access.
 const INTERNAL_ASSOCIATIONS = new Set(['OWNER', 'MEMBER', 'COLLABORATOR', 'MANNEQUIN']);
 
-const isBot = ({ login, type }: PrAuthor) =>
+export const isBot = ({ login, type }: Pick<PrAuthor, 'login' | 'type'>) =>
   type === 'Bot' || login.endsWith('[bot]') || login.endsWith('-bot');
 
-export const isInternalAuthor = (author: PrAuthor, orgMembers: ReadonlySet<string>): boolean =>
+export const hasWriteAccess = (permission: string) => permission === 'admin' || permission === 'write';
+
+export const isInternalAuthor = (author: PrAuthor, repoWriters: ReadonlySet<string>): boolean =>
   isBot(author) ||
   INTERNAL_ASSOCIATIONS.has(author.association) ||
-  orgMembers.has(author.login.toLowerCase());
+  repoWriters.has(author.login);
 
 export const resolveSyncTarget = (
   prTicket: LinearTicket | undefined,

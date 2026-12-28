@@ -10,9 +10,6 @@ inputs:
   github-token:
     description: 'GitHub token with pull-requests:read and issues:write (pass github.token)'
     required: true
-  github-org-token:
-    description: 'GitHub token that can read private org members (org "Members: read"), used to skip PRs by internal authors'
-    required: true
   dry-run:
     description: 'Log what would happen to each PR without writing to GitHub or Linear'
     required: false
@@ -36,6 +33,5 @@ runs:
         LINEAR_API_KEY: ${{ inputs.linear-api-key }}
         LINEAR_TEAM_ID: ${{ inputs.linear-team-id }}
         GITHUB_TOKEN: ${{ inputs.github-token }}
-        GITHUB_ORG_TOKEN: ${{ inputs.github-org-token }}
         DRY_RUN: ${{ inputs.dry-run }}
       run: ${{ github.action_path }}/node_modules/.bin/tsx --unhandled-rejections=strict ${{ github.action_path }}/index.ts
