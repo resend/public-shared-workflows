@@ -1,6 +1,13 @@
 import * as core from '@actions/core';
 import * as github from '@actions/github';
-import { isInternalAuthor, resolveSyncTarget, type LinearTicket } from './rules';
+import {
+  hasWriteAccess,
+  isInternalAuthor,
+  isKnownInternal,
+  resolveSyncTarget,
+  type LinearTicket,
+  type PrAuthor,
+} from './rules';
 
 const LINEAR_API_URL = 'https://api.linear.app/graphql';
 const LABEL = 'linear-synced';
@@ -10,7 +17,6 @@ const LINEAR_PRIORITY_LOW = 4;
 const linearApiKey = process.env.LINEAR_API_KEY!;
 const linearTeamId = process.env.LINEAR_TEAM_ID!;
 const token = process.env.GITHUB_TOKEN!;
-const orgToken = process.env.GITHUB_ORG_TOKEN!;
 const dryRun = process.env.DRY_RUN === 'true';
 
 interface FindAttachmentData {
@@ -100,23 +106,24 @@ const findTicketByAttachmentUrl = async (url: string): Promise<LinearTicket | un
 
 const run = async () => {
   const octokit = github.getOctokit(token);
-  const orgOctokit = github.getOctokit(orgToken);
   const { owner, repo } = github.context.repo;
   let githubPrLabelId: string | undefined;
 
-  // github.token cannot see private org memberships, and most of the org keeps its membership
-  // private, so the member list has to come from a token with org "Members: read".
-  const loadOrgMembers = async (): Promise<Set<string>> => {
-    const [members, publicMembers] = await Promise.all([
-      orgOctokit.paginate(orgOctokit.rest.orgs.listMembers, { org: owner, per_page: 100 }),
-      orgOctokit.paginate(orgOctokit.rest.orgs.listPublicMembers, { org: owner, per_page: 100 }),
-    ]);
-    if (members.length <= publicMembers.length) {
-      throw new Error(
-        `github-org-token can only see public members of ${owner}; it needs the org "Members: read" permission`,
-      );
-    }
-    return new Set(members.map(m => m.login.toLowerCase()));
+  const loadRepoWriters = async (logins: string[]): Promise<Set<string>> => {
+    const permissions = await Promise.all(
+      [...new Set(logins)].map(async username => {
+        try {
+          const { data } = await octokit.rest.repos.getCollaboratorPermissionLevel({ owner, repo, username });
+          return { username, permission: data.permission };
+        } catch (e: unknown) {
+          throw new Error(
+            `Failed to read the permission of ${username} on ${owner}/${repo}: ${(e as Error).message}`,
+            { cause: e },
+          );
+        }
+      }),
+    );
+    return new Set(permissions.filter(p => hasWriteAccess(p.permission)).map(p => p.username));
   };
 
   const getGitHubPrLabelId = async (): Promise<string> => {
@@ -184,18 +191,26 @@ const run = async () => {
     if ((e as { status?: number }).status !== 422) throw e;
   }
 
-  const [allPrs, orgMembers] = await Promise.all([
-    octokit.paginate(octokit.rest.pulls.list, { owner, repo, state: 'open', per_page: 100 }),
-    loadOrgMembers(),
-  ]);
+  const allPrs = await octokit.paginate(octokit.rest.pulls.list, {
+    owner,
+    repo,
+    state: 'open',
+    per_page: 100,
+  });
 
   const unsynced = allPrs.filter(pr => !pr.draft && !pr.labels.some(l => l.name === LABEL));
-  const isInternalPr = (pr: (typeof allPrs)[number]) =>
-    pr.user === null ||
-    isInternalAuthor(
-      { login: pr.user.login, type: pr.user.type, association: pr.author_association },
-      orgMembers,
-    );
+  const authorOf = (pr: (typeof allPrs)[number]): PrAuthor | null =>
+    pr.user && { login: pr.user.login, type: pr.user.type, association: pr.author_association };
+  const repoWriters = await loadRepoWriters(
+    unsynced.flatMap(pr => {
+      const author = authorOf(pr);
+      return author && !isKnownInternal(author) ? [author.login] : [];
+    }),
+  );
+  const isInternalPr = (pr: (typeof allPrs)[number]) => {
+    const author = authorOf(pr);
+    return author === null || isInternalAuthor(author, repoWriters);
+  };
   const untracked = unsynced.filter(pr => !isInternalPr(pr));
 
   if (dryRun) {
