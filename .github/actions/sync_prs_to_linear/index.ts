@@ -1,6 +1,13 @@
 import * as core from '@actions/core';
 import * as github from '@actions/github';
-import { hasWriteAccess, isBot, isInternalAuthor, resolveSyncTarget, type LinearTicket } from './rules';
+import {
+  hasWriteAccess,
+  isInternalAuthor,
+  isKnownInternal,
+  resolveSyncTarget,
+  type LinearTicket,
+  type PrAuthor,
+} from './rules';
 
 const LINEAR_API_URL = 'https://api.linear.app/graphql';
 const LABEL = 'linear-synced';
@@ -105,8 +112,15 @@ const run = async () => {
   const loadRepoWriters = async (logins: string[]): Promise<Set<string>> => {
     const permissions = await Promise.all(
       [...new Set(logins)].map(async username => {
-        const { data } = await octokit.rest.repos.getCollaboratorPermissionLevel({ owner, repo, username });
-        return { username, permission: data.permission };
+        try {
+          const { data } = await octokit.rest.repos.getCollaboratorPermissionLevel({ owner, repo, username });
+          return { username, permission: data.permission };
+        } catch (e: unknown) {
+          throw new Error(
+            `Failed to read the permission of ${username} on ${owner}/${repo}: ${(e as Error).message}`,
+            { cause: e },
+          );
+        }
       }),
     );
     return new Set(permissions.filter(p => hasWriteAccess(p.permission)).map(p => p.username));
@@ -185,15 +199,18 @@ const run = async () => {
   });
 
   const unsynced = allPrs.filter(pr => !pr.draft && !pr.labels.some(l => l.name === LABEL));
+  const authorOf = (pr: (typeof allPrs)[number]): PrAuthor | null =>
+    pr.user && { login: pr.user.login, type: pr.user.type, association: pr.author_association };
   const repoWriters = await loadRepoWriters(
-    unsynced.flatMap(pr => (pr.user && !isBot(pr.user) ? [pr.user.login] : [])),
+    unsynced.flatMap(pr => {
+      const author = authorOf(pr);
+      return author && !isKnownInternal(author) ? [author.login] : [];
+    }),
   );
-  const isInternalPr = (pr: (typeof allPrs)[number]) =>
-    pr.user === null ||
-    isInternalAuthor(
-      { login: pr.user.login, type: pr.user.type, association: pr.author_association },
-      repoWriters,
-    );
+  const isInternalPr = (pr: (typeof allPrs)[number]) => {
+    const author = authorOf(pr);
+    return author === null || isInternalAuthor(author, repoWriters);
+  };
   const untracked = unsynced.filter(pr => !isInternalPr(pr));
 
   if (dryRun) {

@@ -5,7 +5,7 @@ import { hasWriteAccess, isInternalAuthor, resolveSyncTarget } from './rules';
 describe('isInternalAuthor', () => {
   const repoWriters = new Set(['NicolasLopes7']);
 
-  it('treats a private org member as internal even when GitHub reports them as a contributor', () => {
+  it('treats a repo writer as internal even when GitHub reports them as a contributor', () => {
     const author = { login: 'NicolasLopes7', type: 'User', association: 'CONTRIBUTOR' };
     assert.equal(isInternalAuthor(author, repoWriters), true);
   });
@@ -23,6 +23,7 @@ describe('isInternalAuthor', () => {
   it('treats bots as internal', () => {
     assert.equal(isInternalAuthor({ login: 'renovate[bot]', type: 'Bot', association: 'NONE' }, repoWriters), true);
     assert.equal(isInternalAuthor({ login: 'release-bot', type: 'User', association: 'NONE' }, repoWriters), true);
+    assert.equal(isInternalAuthor({ login: 'Copilot', type: 'Bot', association: 'NONE' }, repoWriters), true);
   });
 
   it('treats a contributor without write access as external', () => {

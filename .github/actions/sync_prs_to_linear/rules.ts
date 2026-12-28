@@ -14,18 +14,19 @@ export type SyncTarget =
   | { kind: 'attach-to-existing'; tickets: LinearTicket[] }
   | { kind: 'create' };
 
-// Repo permission instead of org membership: github.token cannot see private members, but it can read their access.
 const INTERNAL_ASSOCIATIONS = new Set(['OWNER', 'MEMBER', 'COLLABORATOR', 'MANNEQUIN']);
 
-export const isBot = ({ login, type }: Pick<PrAuthor, 'login' | 'type'>) =>
+const isBot = ({ login, type }: PrAuthor) =>
   type === 'Bot' || login.endsWith('[bot]') || login.endsWith('-bot');
 
+export const isKnownInternal = (author: PrAuthor): boolean =>
+  isBot(author) || INTERNAL_ASSOCIATIONS.has(author.association);
+
+// GitHub reports private org members as CONTRIBUTOR and github.token cannot list them, so repo permission decides.
 export const hasWriteAccess = (permission: string) => permission === 'admin' || permission === 'write';
 
 export const isInternalAuthor = (author: PrAuthor, repoWriters: ReadonlySet<string>): boolean =>
-  isBot(author) ||
-  INTERNAL_ASSOCIATIONS.has(author.association) ||
-  repoWriters.has(author.login);
+  isKnownInternal(author) || repoWriters.has(author.login);
 
 export const resolveSyncTarget = (
   prTicket: LinearTicket | undefined,
