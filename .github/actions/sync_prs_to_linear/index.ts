@@ -13,6 +13,9 @@ const LINEAR_API_URL = 'https://api.linear.app/graphql';
 const LABEL = 'linear-synced';
 const LINEAR_GITHUB_PR_LABEL = 'GitHub PR';
 const LINEAR_PRIORITY_LOW = 4;
+// Linear's own SLA rule covers synced GitHub issues, but not the tickets this action creates.
+const SLA_DAYS = 20;
+const DAY_IN_MS = 24 * 60 * 60 * 1000;
 
 const linearApiKey = process.env.LINEAR_API_KEY!;
 const linearTeamId = process.env.LINEAR_TEAM_ID!;
@@ -276,6 +279,7 @@ const run = async () => {
             title: `#${pr.number} ${pr.title}`,
             description: `GitHub PR by @${pr.user?.login}: ${pr.html_url}\n\n${pr.body ?? ''}`,
             priority: LINEAR_PRIORITY_LOW,
+            slaBreachesAt: new Date(Date.now() + SLA_DAYS * DAY_IN_MS).toISOString(),
             labelIds: [linearLabelId],
           },
         });
