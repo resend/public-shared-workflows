@@ -1,5 +1,5 @@
 name: Sync PRs to Linear
-description: 'Syncs open, non-draft GitHub PRs to Linear as issues, idempotent via label + attachment deduplication'
+description: 'Syncs open, non-draft GitHub PRs by external authors to Linear, attaching them to the ticket of the issue they close when there is one'
 inputs:
   linear-api-key:
     description: 'Linear API key (pass secrets.LINEAR_API_KEY)'
@@ -10,11 +10,15 @@ inputs:
   github-token:
     description: 'GitHub token with pull-requests:read and issues:write (pass github.token)'
     required: true
+  dry-run:
+    description: 'Log what would happen to each PR without writing to GitHub or Linear'
+    required: false
+    default: 'false'
 
 runs:
   using: "composite"
   steps:
-    - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+    - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
       with:
         node-version: "22"
 
@@ -29,4 +33,5 @@ runs:
         LINEAR_API_KEY: ${{ inputs.linear-api-key }}
         LINEAR_TEAM_ID: ${{ inputs.linear-team-id }}
         GITHUB_TOKEN: ${{ inputs.github-token }}
+        DRY_RUN: ${{ inputs.dry-run }}
       run: ${{ github.action_path }}/node_modules/.bin/tsx --unhandled-rejections=strict ${{ github.action_path }}/index.ts
