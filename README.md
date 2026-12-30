@@ -11,6 +11,7 @@ Syncs open, non-draft PRs by external authors to Linear. Idempotent: it uses a `
 - A PR by a bot, a public org member, a repo collaborator or anyone with write access to the repo is skipped. A private org member without write access is treated as external.
 - A PR that closes a GitHub issue already tracked in Linear is attached to that ticket. No new ticket is created.
 - Any other PR gets a new low-priority ticket with the `GitHub PR` label.
+- The ticket shows the state of the PR. The link does not change the ticket's status and posts no comment on the PR.
 
 **Required permissions:**
 ```yaml

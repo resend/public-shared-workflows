@@ -41,9 +41,10 @@ interface CreateIssueData {
   };
 }
 
-interface CreateAttachmentData {
-  attachmentCreate: {
+interface LinkPrData {
+  attachmentLinkGitHubPR: {
     success: boolean;
+    attachment: { sourceType: string | null };
   };
 }
 
@@ -75,9 +76,17 @@ const CREATE_ISSUE_MUTATION = `mutation CreateIssue($input: IssueCreateInput!) {
   }
 }`;
 
-const CREATE_ATTACHMENT_MUTATION = `mutation CreateAttachment($input: AttachmentCreateInput!) {
-  attachmentCreate(input: $input) {
+// Other link kinds run the team's PR status automations, which move the ticket out of Triage.
+const LINK_PR_MUTATION = `mutation LinkPr($issueId: String!, $url: String!, $title: String!) {
+  attachmentLinkGitHubPR(
+    issueId: $issueId
+    url: $url
+    title: $title
+    linkKind: links
+    skipLinkback: true
+  ) {
     success
+    attachment { sourceType }
   }
 }`;
 
@@ -166,11 +175,16 @@ const run = async () => {
   };
 
   const attachPr = async (ticket: LinearTicket, pr: { number: number; html_url: string }) => {
-    const data = await linearFetch<CreateAttachmentData>(CREATE_ATTACHMENT_MUTATION, {
-      input: { issueId: ticket.id, url: pr.html_url, title: `GitHub PR #${pr.number}` },
+    const { attachmentLinkGitHubPR: link } = await linearFetch<LinkPrData>(LINK_PR_MUTATION, {
+      issueId: ticket.id,
+      url: pr.html_url,
+      title: `GitHub PR #${pr.number}`,
     });
-    if (!data.attachmentCreate.success) {
+    if (!link.success) {
       throw new Error(`Failed to attach PR #${pr.number} to ${ticket.identifier}`);
+    }
+    if (link.attachment.sourceType !== 'github') {
+      core.warning(`PR #${pr.number} is a plain link on ${ticket.identifier}, so Linear will not show its state`);
     }
   };
 
